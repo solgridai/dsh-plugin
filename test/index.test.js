@@ -9,12 +9,15 @@ import {
   applyWithCli,
   buildCliEnv,
   buildNotReportedNotice,
+  buildOrderActionTimeoutNotice,
+  buildOrderNotReportedNotice,
   buildTimeoutNotice,
   createAbortError,
   extractRunId,
   firstPositionalCommand,
   isLoginCommand,
   isRunCommand,
+  orderKeyedAction,
   parseRunReport,
   parseSkillMarkdown,
   resolveTimeoutMs,
@@ -152,6 +155,21 @@ describe('command detection', () => {
     assert.equal(isRunCommand(['discover', '-q', 'run']), false)
     assert.equal(isRunCommand([]), false)
   })
+
+  it('detects keyed orders actions and no other orders subcommands', () => {
+    assert.equal(orderKeyedAction(['orders', 'create', '-s', 'mecha', '--values', '@v.json', '--json']), 'create')
+    assert.equal(orderKeyedAction(['--lang', 'zh', 'orders', 'accept', '-i', '01', '--json']), 'accept')
+    assert.equal(orderKeyedAction(['orders', 'deliver', '-i', '01', '--asset', 'a', '--preview', 'p']), 'deliver')
+    assert.equal(orderKeyedAction(['orders', 'create', '--help']), 'create') // help exits before any submission
+    assert.equal(orderKeyedAction(['orders', 'get', '-i', '01']), undefined)
+    assert.equal(orderKeyedAction(['orders', 'list', '--incoming']), undefined)
+    assert.equal(orderKeyedAction(['orders', 'watch', '--timeout', '300']), undefined)
+    assert.equal(orderKeyedAction(['orders', '--help']), undefined)
+    assert.equal(orderKeyedAction(['orders']), undefined)
+    assert.equal(orderKeyedAction(['runs', 'create', '--values', '{}']), undefined)
+    assert.equal(orderKeyedAction(['commissions', 'create', '-t', 'x']), undefined)
+    assert.equal(orderKeyedAction([]), undefined)
+  })
 })
 
 describe('timeout notices', () => {
@@ -198,6 +216,38 @@ describe('timeout notices', () => {
     assert.match(notice, /before it reported its idempotency key/)
     assert.match(notice, /no run was started/)
     assert.match(notice, /re-running the identical command is safe/)
+  })
+
+  it('builds an orders recovery notice naming the key, the retry command and the list view', () => {
+    const create = buildOrderActionTimeoutNotice({
+      timeoutMs: 1_000,
+      idempotencyKey: 'job wait=1',
+      action: 'create',
+    })
+    assert.match(create, /WAIT_TIMEOUT/)
+    assert.match(create, /orders create may still have gone through on Solgrid and its price is held in Spark/)
+    assert.match(create, /idempotencyKey: job wait=1/)
+    assert.match(create, /a fresh key performs the action a second time/)
+    assert.match(create, /Retry the identical command with: --idempotency-key='job wait=1'$/m)
+    assert.match(create, /Check it with: solgrid orders list --json$/m)
+    assert.doesNotMatch(create, /--incoming/) // the requester sees placed orders by default
+
+    const accept = buildOrderActionTimeoutNotice({ timeoutMs: 1_000, idempotencyKey: 'k', action: 'accept' })
+    assert.match(accept, /orders accept may still have gone through on Solgrid\./)
+    assert.match(accept, /Check it with: solgrid orders list --incoming --json$/m)
+
+    // Option-looking keys keep the single-token = form, as in the run notice.
+    const version = buildOrderActionTimeoutNotice({ timeoutMs: 1_000, idempotencyKey: '--version', action: 'deliver' })
+    assert.match(version, /--idempotency-key=--version$/m)
+  })
+
+  it('says an orders action was never sent when the CLI was killed before reporting', () => {
+    const notice = buildOrderNotReportedNotice(1_000, 'accept')
+    assert.match(notice, /WAIT_TIMEOUT/)
+    assert.match(notice, /before it reported its idempotency key/)
+    assert.match(notice, /the orders accept was never sent/)
+    assert.match(notice, /re-running the identical command is safe/)
+    assert.doesNotMatch(notice, /idempotencyKey: /)
   })
 })
 
@@ -569,6 +619,83 @@ describe('solgrid plugin integration', () => {
       )
       assert.equal(spaced.status, 'timeout')
       assert.match(spaced.hint, /idempotencyKey: job wait=1/)
+    } finally {
+      dispose()
+    }
+  })
+
+  it('echoes the generated key for keyed orders actions, verbatim', async () => {
+    const { ctx, tools, dispose } = createMockCtx()
+    applyWithCli(ctx, {}, resolved)
+    try {
+      const res = await tools[0].execute(
+        { args: ['orders', 'create', '-s', 'mecha', '--values', '@brief.json', '--idempotency-key', 'agent-key-3', '--json'] },
+        makeExec(),
+      )
+      assert.equal(res.status, 'ok')
+      const parsed = JSON.parse(res.stdout)
+      assert.deepEqual(parsed.args, [
+        'orders',
+        'create',
+        '-s',
+        'mecha',
+        '--values',
+        '@brief.json',
+        '--idempotency-key',
+        'agent-key-3',
+        '--json',
+      ]) // argv untouched
+      assert.equal(parsed.key, 'agent-key-3') // the CLI resolved and reported it
+    } finally {
+      dispose()
+    }
+  })
+
+  it('returns an orders recovery hint naming the key when a keyed action is killed', async () => {
+    const { ctx, tools, dispose } = createMockCtx()
+    applyWithCli(ctx, {}, resolved)
+    try {
+      // CLI 0.8.0+: orders create reports its key on stderr before submitting, exactly like
+      // run — a tool-level kill must therefore name the key instead of risking a second order.
+      const res = await tools[0].execute(
+        { args: ['orders', 'create', '-s', 'mecha', '--hang'], timeoutMs: 150 },
+        makeExec(),
+      )
+      assert.equal(res.status, 'timeout')
+      assert.match(res.stderr, /^solgrid: \{"idempotencyKey":"mock-generated-key"\}$/)
+      assert.match(res.hint, /WAIT_TIMEOUT/)
+      assert.match(res.hint, /idempotencyKey: mock-generated-key/)
+      assert.match(res.hint, /Retry the identical command with: --idempotency-key=mock-generated-key/)
+      assert.match(res.hint, /Check it with: solgrid orders list --json/)
+      assert.doesNotMatch(res.hint, /--incoming/) // create is the requester side
+
+      const accept = await tools[0].execute(
+        { args: ['orders', 'accept', '-i', '01', '--hang'], timeoutMs: 150 },
+        makeExec(),
+      )
+      assert.equal(accept.status, 'timeout')
+      assert.match(accept.hint, /idempotencyKey: mock-generated-key/)
+      assert.match(accept.hint, /Check it with: solgrid orders list --incoming --json/) // author side
+    } finally {
+      dispose()
+    }
+  })
+
+  it('says an orders action was never sent when killed before the report', async () => {
+    const { ctx, tools, dispose } = createMockCtx()
+    applyWithCli(ctx, {}, resolved)
+    try {
+      // --silent-hang: the child hangs before writing the report line — by protocol, before
+      // any submission — so the recovery notice must say re-running is safe, without a key.
+      const res = await tools[0].execute(
+        { args: ['orders', 'deliver', '-i', '01', '--silent-hang'], timeoutMs: 150 },
+        makeExec(),
+      )
+      assert.equal(res.status, 'timeout')
+      assert.equal(res.stderr, '')
+      assert.match(res.hint, /before it reported its idempotency key/)
+      assert.match(res.hint, /the orders deliver was never sent/)
+      assert.doesNotMatch(res.hint, /idempotencyKey: /)
     } finally {
       dispose()
     }

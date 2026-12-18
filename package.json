@@ -1,6 +1,6 @@
 {
   "name": "@solgridai/dsh-plugin",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Discover and run Solgrid third-party tools and creative skills (social media data, image & video generation, and more) in DeepSeek Harness — zero setup.",
   "author": "Solgrid",
   "license": "MIT",
@@ -59,7 +59,7 @@
     "prepublishOnly": "npm run check"
   },
   "dependencies": {
-    "@solgridai/cli": "^0.7.0"
+    "@solgridai/cli": "^0.8.0"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.1.0",
