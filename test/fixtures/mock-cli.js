@@ -4,6 +4,11 @@
 // `solgrid: idempotencyKey=<key> wait=<seconds>` is written to stderr before any work.
 const args = process.argv.slice(2)
 const cmd = args[0]
+// Keyed money-moving actions (CLI 0.8.0+): report their idempotency key on stderr, no wait.
+const ordersAction =
+  cmd === 'orders' && (args[1] === 'create' || args[1] === 'accept' || args[1] === 'deliver')
+    ? args[1]
+    : undefined
 
 if (cmd === 'echo') {
   console.log(
@@ -30,7 +35,7 @@ if (cmd === 'sleep') {
     console.log('awake')
     process.exit(0)
   }, ms)
-} else if (cmd === 'run' || (cmd === 'runs' && args[1] === 'get')) {
+} else if (cmd === 'run' || (cmd === 'runs' && args[1] === 'get') || ordersAction !== undefined) {
   // Key resolution: explicit flag, then a generated key — reported on stderr as JSON before work.
   let key
   for (let i = 1; i < args.length; i++) {
@@ -70,7 +75,9 @@ if (cmd === 'sleep') {
   const report =
     cmd === 'run'
       ? { idempotencyKey: key, ...(wait !== undefined ? { wait } : {}) }
-      : { wait: wait ?? 300 }
+      : ordersAction !== undefined
+        ? { idempotencyKey: key }
+        : { wait: wait ?? 300 }
   if (cmd === 'runs' && wait === undefined) {
     // runs get without --wait reports nothing and returns immediately.
     console.log(JSON.stringify({ args }))
@@ -85,9 +92,15 @@ if (cmd === 'sleep') {
     if (args.includes('--hang')) {
       setTimeout(() => process.exit(0), 60_000)
     } else {
-      const delay = wait !== undefined ? wait * 1000 + 300 : 0
+      const delay = ordersAction !== undefined ? 0 : wait !== undefined ? wait * 1000 + 300 : 0
       setTimeout(() => {
-        console.log(JSON.stringify({ args, ...(cmd === 'run' ? { key, wait: wait ?? null } : {}) }))
+        console.log(
+          JSON.stringify({
+            args,
+            ...(cmd === 'run' || ordersAction !== undefined ? { key } : {}),
+            ...(cmd === 'run' ? { wait: wait ?? null } : {}),
+          }),
+        )
         process.exit(0)
       }, delay)
     }

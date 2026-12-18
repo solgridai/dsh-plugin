@@ -60,6 +60,7 @@ Timeouts are layered so paid runs are never lost to a hard kill (via the bundled
 
 - Every `run` reports its resolved idempotency key and wait budget on stderr before submitting — the plugin never modifies the arguments.
 - The CLI prints `solgrid: {"idempotencyKey":"<key>","wait":<seconds>}` to stderr before submitting. stderr is not buffered by `--json` mode, so the line survives even a SIGKILL. The plugin reads it to align its timeout with the wait budget — the CLI's own `WAIT_TIMEOUT`, with run ID, key and recovery commands, is what the agent sees — and to name the exact key in a recovery hint when it must stop the CLI mid-run.
+- The keyed `orders` actions (`create`, `accept`, `deliver`, CLI 0.8.0+) report their idempotency key the same way; when the plugin must stop one mid-flight, its hint names the exact key to re-run with — a fresh key performs the action a second time (`orders create` would place and hold Spark for another order).
 - `defaultTimeoutMs` / the tool's `timeoutMs` remain as a safety net against hung processes (downloads, network stalls).
 
 ## Development

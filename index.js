@@ -54,7 +54,9 @@ export function shellQuote(value) {
 
 /**
  * Parse the CLI's stderr report line — `solgrid: {"idempotencyKey":"<key>","wait":<seconds>}` —
- * written by `run` and `runs get --wait` before any network I/O. The payload is JSON, so keys
+ * written by `run` and `runs get --wait` before any network I/O, and (since CLI 0.8.0) by the
+ * keyed `orders` actions (`create`, `accept`, `deliver`) before their submission. The payload
+ * is JSON, so keys
  * with spaces, `=` or even newlines are carried losslessly; stderr is not buffered by `--json`,
  * so the line survives a SIGKILL at any point, carrying the CLI's own resolved key and wait
  * budget.
@@ -84,7 +86,7 @@ const DSH_SKILL_PREAMBLE = `> **DeepSeek Harness (\`dsh\`) runtime note:** Use t
 >
 > For device-code login, call \`solgrid\` with \`{ "args": ["login", "--json"] }\`: it returns the authorization link and code immediately while polling in the background. Relay the link and code to the user; once they approve in their browser, run \`{ "args": ["whoami", "--json"] }\` or re-run the command that failed.
 >
-> Timeouts on paid runs: before submitting, the CLI reports \`solgrid: {"idempotencyKey":"<key>","wait":<seconds>}\` on stderr, so this tool aligns its timeout with the wait budget. If the tool ever returns \`status: "timeout"\` for a \`run\`, its hint names the effective \`idempotencyKey\`: recover the result with \`{ "args": ["runs", "get", "--idempotency-key", "<key>", "--wait", "--json"] }\`, or re-run the same command with \`--idempotency-key <key>\`. Never resubmit with a fresh key — the original run may complete and be billed.
+> Timeouts on paid runs: before submitting, the CLI reports \`solgrid: {"idempotencyKey":"<key>","wait":<seconds>}\` on stderr, so this tool aligns its timeout with the wait budget. If the tool ever returns \`status: "timeout"\` for a \`run\`, its hint names the effective \`idempotencyKey\`: recover the result with \`{ "args": ["runs", "get", "--idempotency-key", "<key>", "--wait", "--json"] }\`, or re-run the same command with \`--idempotency-key <key>\`. Never resubmit with a fresh key — the original run may complete and be billed. The same applies to \`orders create\` / \`accept\` / \`deliver\`: their hint names the key to re-run with (a fresh key performs the action a second time — \`orders create\` would place and hold Spark for another order).
 >
 > To upgrade, update \`@solgridai/dsh-plugin\` from DSH **Plugins** rather than running \`npm install -g @solgridai/cli\`.
 >
@@ -115,7 +117,7 @@ const DSH_SKILL_PREAMBLE = `> **DeepSeek Harness (\`dsh\`) runtime note:** Use t
  * @property {number} exitCode
  * @property {string} stdout
  * @property {string} stderr
- * @property {string} [hint] WAIT_TIMEOUT-style recovery notice attached when a run is cut off by the tool timeout.
+ * @property {string} [hint] WAIT_TIMEOUT-style recovery notice attached when a keyed money-moving command (`run`, or `orders create`/`accept`/`deliver`) is cut off by the tool timeout.
  */
 
 /** Cordis plugin name. */
@@ -243,14 +245,67 @@ export function isLoginCommand(args) {
 }
 
 /**
- * Return true when CLI arguments invoke the paid `run` command — the only one that reports
- * its idempotency key on stderr. `run --help` counts too: help exits before any submission.
+ * Return true when CLI arguments invoke the paid `run` command, which reports its idempotency
+ * key on stderr before submitting (as do the keyed `orders` actions — see `orderKeyedAction`).
+ * `run --help` counts too: help exits before any submission.
  * @param {readonly string[]} args
  * @returns {boolean}
  */
 export function isRunCommand(args) {
   if (!Array.isArray(args) || args.length === 0) return false
   return firstPositionalCommand(args) === 'run'
+}
+
+/**
+ * The `orders` subcommands that report an idempotency key on stderr and move money when they
+ * succeed: `create` places the order and holds the requester's Spark, `accept` commits the
+ * author, `deliver` submits the work. A retry with a fresh key performs the action a second
+ * time, so a tool-level timeout must name the key to re-run with — same as `run`. `--help`
+ * counts too: help exits before any submission.
+ * @param {readonly string[]} args
+ * @returns {'create' | 'accept' | 'deliver' | undefined}
+ */
+export function orderKeyedAction(args) {
+  if (!Array.isArray(args) || args.length === 0) return undefined
+  /** @type {string[]} */
+  const positionals = []
+  let skipValue = false
+  for (const token of args) {
+    if (skipValue) {
+      skipValue = false
+      continue
+    }
+    if (token === '--lang') {
+      skipValue = true
+      continue
+    }
+    if (token.startsWith('--lang=') || token === '--version' || token === '-v') continue
+    if (token.startsWith('-')) continue
+    positionals.push(token)
+    if (positionals.length === 2) break
+  }
+  if (positionals[0] !== 'orders') return undefined
+  const action = positionals[1]
+  return action === 'create' || action === 'accept' || action === 'deliver' ? action : undefined
+}
+
+/**
+ * A command whose timeout triggers a recovery notice: it moves money and reports its
+ * idempotency key on stderr before submitting.
+ * @typedef {{ kind: 'run' } | { kind: 'order', action: 'create' | 'accept' | 'deliver' }} RecoveryTarget
+ */
+
+/**
+ * Pick the recovery target for CLI arguments: `run` charges the wallet, and the keyed
+ * `orders` actions place or advance an order. All of them report their idempotency key on
+ * stderr before submitting, so a tool-level timeout can name the exact key to retry with.
+ * @param {readonly string[]} args
+ * @returns {RecoveryTarget | undefined}
+ */
+export function recoveryTarget(args) {
+  if (isRunCommand(args)) return { kind: 'run' }
+  const action = orderKeyedAction(args)
+  return action !== undefined ? { kind: 'order', action } : undefined
 }
 
 /**
@@ -320,6 +375,47 @@ export function buildNotReportedNotice(timeoutMs) {
   return [
     `WAIT_TIMEOUT: the solgrid tool stopped the CLI after ~${seconds}s, before it reported its idempotency key.`,
     'The CLI reports the key before submitting anything, so no run was started; re-running the identical command is safe.',
+  ].join('\n')
+}
+
+/**
+ * Build a WAIT_TIMEOUT-style recovery notice for a keyed `orders` action (`create`, `accept` or
+ * `deliver`) cut off by the tool-level timeout. Like `run`, these report their idempotency key
+ * on stderr before submitting, and a retry with a fresh key performs the action a second time
+ * — `create` would place and hold Spark for another order.
+ * @param {{ timeoutMs: number, idempotencyKey: string, action: 'create' | 'accept' | 'deliver' }} info
+ * @returns {string}
+ */
+export function buildOrderActionTimeoutNotice({ timeoutMs, idempotencyKey, action }) {
+  const seconds = Math.max(1, Math.round(timeoutMs / 1000))
+  // Single-token `--idempotency-key=<key>` form, as in the run notice: the space form would
+  // let the root program eat an option-looking key mid-stream.
+  const quotedKey = shellQuote(idempotencyKey)
+  const held = action === 'create' ? ' and its price is held in Spark' : ''
+  const listFlag = action === 'create' ? '' : ' --incoming'
+  return [
+    `WAIT_TIMEOUT: the solgrid tool stopped the CLI after ~${seconds}s, before it could report the outcome.`,
+    `The orders ${action} may still have gone through on Solgrid${held}. Re-run the identical command with the same idempotency key — a fresh key performs the action a second time.`,
+    `idempotencyKey: ${idempotencyKey}`,
+    `Retry the identical command with: --idempotency-key=${quotedKey}`,
+    `Check it with: solgrid orders list${listFlag} --json`,
+  ].join('\n')
+}
+
+/**
+ * Build the recovery notice for a keyed `orders` action killed before the CLI reported its
+ * idempotency key. The CLI writes the report line before submitting anything, so no line
+ * means nothing was sent: re-running the identical command is safe — no key needed, nothing
+ * to lose.
+ * @param {number} timeoutMs
+ * @param {'create' | 'accept' | 'deliver'} action
+ * @returns {string}
+ */
+export function buildOrderNotReportedNotice(timeoutMs, action) {
+  const seconds = Math.max(1, Math.round(timeoutMs / 1000))
+  return [
+    `WAIT_TIMEOUT: the solgrid tool stopped the CLI after ~${seconds}s, before it reported its idempotency key.`,
+    `The CLI reports the key before submitting anything, so the orders ${action} was never sent; re-running the identical command is safe.`,
   ].join('\n')
 }
 
@@ -444,10 +540,10 @@ export function applyWithCli(ctx, config = {}, resolved = resolveSolgridCli()) {
    * @param {number} timeoutMs
    * @param {AbortSignal} signal
    * @param {NodeJS.ProcessEnv} [env]
-   * @param {boolean} [isRun] true for paid `run` invocations; enables the recovery notices
+   * @param {RecoveryTarget | undefined} [recovery] keyed money-moving commands (`run`, `orders create/accept/deliver`); enables the recovery notices
    * @returns {Promise<CliRunResult>}
    */
-  const runCli = (cliArgs, cwd, timeoutMs, signal, env, isRun) =>
+  const runCli = (cliArgs, cwd, timeoutMs, signal, env, recovery) =>
     new Promise((resolve, reject) => {
       if (signal.aborted) {
         reject(createAbortError(signal, 'solgrid command aborted'))
@@ -569,15 +665,23 @@ export function applyWithCli(ctx, config = {}, resolved = resolveSolgridCli()) {
       child.on('close', (code) => {
         /** @type {string | undefined} */
         let hint
-        if (timedOut && isRun) {
+        if (timedOut && recovery !== undefined) {
           hint =
             reportedKey !== undefined
-              ? buildTimeoutNotice({
-                  timeoutMs: currentTimeoutMs,
-                  idempotencyKey: reportedKey,
-                  runId: extractRunId(stdout),
-                })
-              : buildNotReportedNotice(currentTimeoutMs)
+              ? recovery.kind === 'run'
+                ? buildTimeoutNotice({
+                    timeoutMs: currentTimeoutMs,
+                    idempotencyKey: reportedKey,
+                    runId: extractRunId(stdout),
+                  })
+                : buildOrderActionTimeoutNotice({
+                    timeoutMs: currentTimeoutMs,
+                    idempotencyKey: reportedKey,
+                    action: recovery.action,
+                  })
+              : recovery.kind === 'run'
+                ? buildNotReportedNotice(currentTimeoutMs)
+                : buildOrderNotReportedNotice(currentTimeoutMs, recovery.action)
         }
         finish({
           status: timedOut ? 'timeout' : code === 0 ? 'ok' : 'error',
@@ -722,7 +826,7 @@ export function applyWithCli(ctx, config = {}, resolved = resolveSolgridCli()) {
             hint: {
               type: 'string',
               description:
-                'Recovery notice present when a paid `run` was cut off by the tool timeout: names the idempotency key (and run ID when known) with follow-up commands.',
+                'Recovery notice present when a keyed money-moving command (`run`, or `orders create`/`accept`/`deliver`) was cut off by the tool timeout: names the idempotency key (and run ID when known) with follow-up commands.',
             },
           },
         },
@@ -764,9 +868,9 @@ export function applyWithCli(ctx, config = {}, resolved = resolveSolgridCli()) {
         if (isLoginCommand(args.args)) {
           return await startLogin(args.args, cwd, exec.signal)
         }
-        const isRun = isRunCommand(args.args)
+        const recovery = recoveryTarget(args.args)
         const timeoutMs = args.timeoutMs ?? defaultTimeoutMs
-        return await runCli(args.args, cwd, timeoutMs, exec.signal, buildCliEnv(config), isRun)
+        return await runCli(args.args, cwd, timeoutMs, exec.signal, buildCliEnv(config), recovery)
       },
       presentCall: (args) => ({
         card: 'generic',
